@@ -1,0 +1,157 @@
+name: Signed SBOM of an NCS release
+description: >
+  Generate, sign and verify the SPDX SBOM of an nRF Connect SDK release inside
+  the toolchain image of that release, and upload it to artifactory.
+
+branding:
+  icon: shield
+  color: blue
+
+inputs:
+  ncs_ref:
+    description: 'Release tag to scan, for example v3.4.3'
+    required: true
+  spdx_version:
+    description: "SPDX version of the report: '2.3' or '3.0'"
+    required: false
+    default: '2.3'
+  signing_key:
+    description: >
+      Content of the private key file used to sign the report.
+    required: true
+  signing_password:
+    description: Passphrase of the signing key.
+    required: false
+    default: ''
+  upload:
+    description: Upload the signed report as a workflow artifact
+    required: false
+    default: 'true'
+
+outputs:
+  name:
+    description: File name of the signed report
+    value: ${{ steps.report.outputs.name }}
+  path:
+    description: Path of the signed report on the runner
+    value: ${{ steps.report.outputs.path }}
+  commit:
+    description: Commit of the scanned release
+    value: ${{ steps.find.outputs.commit }}
+
+runs:
+  using: composite
+  steps:
+    # The public key is read from the variable SBOM_PUBLIC_KEY (org scope).
+    - name: Check the signing setup
+      shell: bash
+      env:
+        HAS_SIGNING_KEY: ${{ inputs.signing_key != '' }}
+        SBOM_PUBLIC_KEY: ${{ vars.SBOM_PUBLIC_KEY }}
+        NCS_REF: ${{ inputs.ncs_ref }}
+        SPDX_VERSION: ${{ inputs.spdx_version }}
+      run: |
+        if [ "$HAS_SIGNING_KEY" != 'true' ]; then
+          echo "::error::The input signing_key is empty"
+          exit 1
+        fi
+        if ! printf '%s\n' "$SBOM_PUBLIC_KEY" | openssl pkey -pubin -noout; then
+          echo "::error::The variable SBOM_PUBLIC_KEY is missing or is not a PEM public key"
+          exit 1
+        fi
+        if [[ ! "$NCS_REF" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.-]+)?$ ]]; then
+          echo "::error::ncs_ref must be a release tag, for example v3.4.3"
+          exit 1
+        fi
+        if [ "$SPDX_VERSION" != '2.3' ] && [ "$SPDX_VERSION" != '3.0' ]; then
+          echo "::error::spdx_version must be '2.3' or '3.0'"
+          exit 1
+        fi
+
+    - name: Check out the release
+      uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      with:
+        ref: refs/tags/${{ inputs.ncs_ref }}
+        path: ncs/nrf
+        persist-credentials: false
+
+    # Fail here rather than after the whole release is fetched.
+    - name: Check that the release can sign reports
+      shell: bash
+      working-directory: ncs/nrf
+      run: |
+        if ! grep -q -- '--sign-key' scripts/west_commands/sbom/args.py; then
+          echo "::error::The ncs-sbom tool of this release cannot sign reports"
+          exit 1
+        fi
+
+    - name: Find the image matching the toolchain of the release
+      id: find
+      shell: bash
+      working-directory: ncs/nrf
+      run: |
+        image="ghcr.io/nrfconnect/sdk-nrf-toolchain:$(./scripts/print_toolchain_checksum.sh)"
+        docker manifest inspect "$image" > /dev/null
+        echo "image=$image" >> "$GITHUB_OUTPUT"
+        echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+    # The input is every file of the workspace, except the data of git and west.
+    - name: Generate, sign and verify the SPDX report
+      id: report
+      shell: bash
+      env:
+        IMAGE: ${{ steps.find.outputs.image }}
+        NCS_REF: ${{ inputs.ncs_ref }}
+        SPDX_VERSION: ${{ inputs.spdx_version }}
+        SBOM_SIGNING_KEY: ${{ inputs.signing_key }}
+        COSIGN_PASSWORD: ${{ inputs.signing_password }}
+        SBOM_PUBLIC_KEY: ${{ vars.SBOM_PUBLIC_KEY }}
+      run: |
+        keydir="$(mktemp -d "$RUNNER_TEMP/sbom-keys.XXXXXX")"
+        trap 'rm -rf "$keydir"' EXIT
+        (umask 077 && printf '%s\n' "$SBOM_SIGNING_KEY" > "$keydir/sbom-signing.key")
+        unset SBOM_SIGNING_KEY
+        printf '%s\n' "$SBOM_PUBLIC_KEY" > "$keydir/sbom-signing.pub"
+
+        if [ "$SPDX_VERSION" = '3.0' ]; then
+          name="ncs-sbom-$NCS_REF.jsonld"
+        else
+          name="ncs-sbom-$NCS_REF.spdx"
+        fi
+        mkdir -p "$GITHUB_WORKSPACE/sbom"
+
+        docker run --rm --user root \
+          -v "$GITHUB_WORKSPACE:/work" \
+          -v "$keydir:/keys:ro" \
+          -w /work/ncs \
+          -e SPDX_VERSION -e COSIGN_PASSWORD -e NAME="$name" \
+          -e PYTHONDONTWRITEBYTECODE=1 \
+          "$IMAGE" bash -euo pipefail -c '
+            git config --global --add safe.directory "*"
+            west init -l nrf
+            west update --narrow -o=--depth=1
+            pip3 install -r nrf/scripts/requirements-west-ncs-sbom.txt
+
+            report="/work/sbom/$NAME"
+            west ncs-sbom \
+              --input-files "**/*" "!**/.git" "!**/.git/**/*" "!.west/**/*" \
+              --spdx-version "$SPDX_VERSION" \
+              --output-spdx "$report" \
+              --sign-key /keys/sbom-signing.key
+
+            west ncs-sbom \
+              --verify-spdx "$report" \
+              --verify-key /keys/sbom-signing.pub
+          '
+
+        echo "name=$name" >> "$GITHUB_OUTPUT"
+        echo "path=$GITHUB_WORKSPACE/sbom/$name" >> "$GITHUB_OUTPUT"
+
+    - name: Upload the signed report
+      if: inputs.upload == 'true'
+      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      with:
+        name: ${{ steps.report.outputs.name }}
+        path: sbom/
+        if-no-files-found: error
+        overwrite: true
