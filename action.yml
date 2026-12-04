@@ -106,7 +106,19 @@ runs:
       working-directory: ncs/nrf
       run: |
         image="ghcr.io/nrfconnect/sdk-nrf-toolchain:$(./scripts/print_toolchain_checksum.sh)"
-        docker manifest inspect "$image" > /dev/null
+        # The image is built by the docker workflow of the release, which can
+        # still be running just after the tag is pushed.
+        timeout=1800
+        interval=300
+        deadline=$((SECONDS + timeout))
+        until docker manifest inspect "$image" > /dev/null 2>&1; do
+          if [ "$SECONDS" -ge "$deadline" ]; then
+            echo "::error::Toolchain image $image not found after ${timeout}s. It is published by the docker workflow of the release; check that it has run."
+            exit 1
+          fi
+          echo "Image $image not available yet, retrying in ${interval}s"
+          sleep "$interval"
+        done
         echo "image=$image" >> "$GITHUB_OUTPUT"
         echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
