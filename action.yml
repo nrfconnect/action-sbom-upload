@@ -8,13 +8,16 @@ branding:
   color: blue
 
 inputs:
-  ncs_ref:
+  repo_ref:
     description: 'Release tag to scan, for example v3.4.3'
     required: true
   repository:
     description: 'Repository holding the release tag, in owner/name form'
     required: false
     default: 'nrfconnect/sdk-nrf'
+  nrf_path:
+    description: "Path to nrf from west's workspace root."
+    default: manifest
   spdx_version:
     description: "SPDX version of the report: '2.3' or '3.0'"
     required: false
@@ -62,7 +65,7 @@ runs:
       env:
         HAS_SIGNING_KEY: ${{ inputs.signing_key != '' }}
         SBOM_PUBLIC_KEY: ${{ inputs.public_key }}
-        NCS_REF: ${{ inputs.ncs_ref }}
+        REPO_REF: ${{ inputs.repo_ref }}
         SPDX_VERSION: ${{ inputs.spdx_version }}
       run: |
         if [ "$HAS_SIGNING_KEY" != 'true' ]; then
@@ -73,8 +76,8 @@ runs:
           echo "::error::The input public_key is missing or is not a PEM public key"
           exit 1
         fi
-        if [[ ! "$NCS_REF" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.-]+)?$ ]]; then
-          echo "::error::ncs_ref must be a release tag, for example v3.4.3"
+        if [[ ! "$REPO_REF" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.-]+)?$ ]]; then
+          echo "::error::repo_ref must be a release tag, for example v3.4.3"
           exit 1
         fi
         if [ "$SPDX_VERSION" != '2.3' ] && [ "$SPDX_VERSION" != '3.0' ]; then
@@ -86,14 +89,23 @@ runs:
       uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       with:
         repository: ${{ inputs.repository }}
-        ref: ${{ inputs.ncs_ref }}
-        path: ncs/nrf
+        ref: ${{ inputs.repo_ref }}
+        path: workspace/manifest
         persist-credentials: false
 
-    # Fail here rather than after the whole release is fetched.
+    - name: Setup workspace with west
+      shell: bash
+      working-directory: workspace
+      run: |
+        python3 -m venv $RUNNER_TEMP/venv
+        source $RUNNER_TEMP/venv/bin/activate
+        pip install west
+        west init -l manifest
+        west update --narrow -o=--depth=1
+
     - name: Check that the release can sign reports
       shell: bash
-      working-directory: ncs/nrf
+      working-directory: workspace/${{ inputs.nrf_path }}
       run: |
         if ! grep -q -- '--sign-key' scripts/west_commands/sbom/args.py; then
           echo "::error::The ncs-sbom tool of this release cannot sign reports"
@@ -103,7 +115,7 @@ runs:
     - name: Find the image matching the toolchain of the release
       id: find
       shell: bash
-      working-directory: ncs/nrf
+      working-directory: workspace/${{ inputs.nrf_path }}
       run: |
         image="ghcr.io/nrfconnect/sdk-nrf-toolchain:$(./scripts/print_toolchain_checksum.sh)"
         # The image is built by the docker workflow of the release, which can
@@ -129,7 +141,8 @@ runs:
       env:
         ACTION_PATH: ${{ github.action_path }}
         IMAGE: ${{ steps.find.outputs.image }}
-        NCS_REF: ${{ inputs.ncs_ref }}
+        REPO_REF: ${{ inputs.repo_ref }}
+        NRF_PATH: ${{ inputs.nrf_path }}
         SPDX_VERSION: ${{ inputs.spdx_version }}
         SBOM_SIGNING_KEY: ${{ inputs.signing_key }}
         COSIGN_PASSWORD: ${{ inputs.signing_password }}
@@ -142,9 +155,9 @@ runs:
         printf '%s\n' "$SBOM_PUBLIC_KEY" > "$keydir/sbom-signing.pub"
 
         if [ "$SPDX_VERSION" = '3.0' ]; then
-          name="ncs-sbom-$NCS_REF.jsonld"
+          name="ncs-sbom-$REPO_REF.jsonld"
         else
-          name="ncs-sbom-$NCS_REF.spdx"
+          name="ncs-sbom-$REPO_REF.spdx"
         fi
         mkdir -p "$GITHUB_WORKSPACE/sbom"
 
@@ -152,7 +165,7 @@ runs:
           -v "$ACTION_PATH/generate-sbom.sh:/generate-sbom.sh:ro" \
           -v "$GITHUB_WORKSPACE:/work" \
           -v "$keydir:/keys:ro" \
-          -e SPDX_VERSION -e COSIGN_PASSWORD -e NAME="$name" \
+          -e SPDX_VERSION -e COSIGN_PASSWORD -e NAME="$name" -e NRF_PATH="$NRF_PATH" \
           --entrypoint /bin/bash \
           "$IMAGE" /generate-sbom.sh
 
@@ -179,12 +192,12 @@ runs:
     - name: Upload SBOM to artifactory
       shell: bash
       env:
-        NCS_REF: ${{ inputs.ncs_ref }}
+        REPO_REF: ${{ inputs.repo_ref }}
         UPLOAD_PATH: ${{ inputs.jfrog_upload_path }}
       run: |
-        outfile=sbom-${NCS_REF}.zip
+        outfile=sbom-${REPO_REF}.zip
         outfile_path=${RUNNER_TEMP}/${outfile}
-        upload_path=${UPLOAD_PATH}${NCS_REF}/${outfile}
+        upload_path=${UPLOAD_PATH}${REPO_REF}/${outfile}
         cd sbom
         zip -r ${outfile_path} .
         jfrog rt u --flat=true ${outfile_path} ${upload_path}
