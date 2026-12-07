@@ -35,6 +35,10 @@ inputs:
   jfrog_upload_path:
     description: Base upload path in artifactory.
     default: "NCS/external/release/"
+  disable_upload:
+    description: "Set to 'true' to only generate and sign the report, without uploading it to artifactory."
+    required: false
+    default: 'false'
   artifactory_url:
     description: 'Base URL of Artifactory'
     required: false
@@ -173,9 +177,11 @@ runs:
         echo "path=$GITHUB_WORKSPACE/sbom/$name" >> "$GITHUB_OUTPUT"
 
     - name: Set up JFrog CLI
+      if: ${{ inputs.disable_upload != 'true' }}
       uses: jfrog/setup-jfrog-cli@v4.5.11
 
     - name: Setup artifactory server
+      if: ${{ inputs.disable_upload != 'true' }}
       shell: bash
       env:
         ARTIFACTORY_URL: ${{ inputs.artifactory_url }}
@@ -190,6 +196,7 @@ runs:
         jfrog rt ping
 
     - name: Upload SBOM to artifactory
+      if: ${{ inputs.disable_upload != 'true' }}
       shell: bash
       env:
         REPO_REF: ${{ inputs.repo_ref }}
