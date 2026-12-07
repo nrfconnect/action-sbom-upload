@@ -8,14 +8,12 @@
 set -euo pipefail
 set -x
 
-: "${NAME:?}" "${SPDX_VERSION:?}"
+: "${NAME:?}" "${SPDX_VERSION:?}" "${NRF_PATH:?}"
 
 git config --global --add safe.directory '*'
 
-cd /work/ncs
-west init -l nrf
-west update --narrow -o=--depth=1
-pip3 install -r nrf/scripts/requirements-west-ncs-sbom.txt
+cd /work/workspace
+pip3 install -r ${NRF_PATH}/scripts/requirements-west-ncs-sbom.txt
 
 report="/work/sbom/$NAME"
 
