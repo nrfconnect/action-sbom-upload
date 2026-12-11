@@ -49,6 +49,9 @@ inputs:
   artifactory_pass:
     description: 'Artifactory password or API key (pass as workflow secret)'
     required: true
+  filename_prefix:
+    description: 'Prefix to use for SBOM file names (the zip file and inner files)'
+    default: 'ncs-'
 
 outputs:
   name:
@@ -151,6 +154,7 @@ runs:
         SBOM_SIGNING_KEY: ${{ inputs.signing_key }}
         COSIGN_PASSWORD: ${{ inputs.signing_password }}
         SBOM_PUBLIC_KEY: ${{ inputs.public_key }}
+        FILENAME_PREFIX: ${{ inputs.filename_prefix }}
       run: |
         keydir="$(mktemp -d "$RUNNER_TEMP/sbom-keys.XXXXXX")"
         trap 'rm -rf "$keydir"' EXIT
@@ -159,9 +163,9 @@ runs:
         printf '%s\n' "$SBOM_PUBLIC_KEY" > "$keydir/sbom-signing.pub"
 
         if [ "$SPDX_VERSION" = '3.0' ]; then
-          name="ncs-sbom-$REPO_REF.jsonld"
+          name="${FILENAME_PREFIX}sbom-$REPO_REF.jsonld"
         else
-          name="ncs-sbom-$REPO_REF.spdx"
+          name="${FILENAME_PREFIX}sbom-$REPO_REF.spdx"
         fi
         mkdir -p "$GITHUB_WORKSPACE/sbom"
 
@@ -201,8 +205,9 @@ runs:
       env:
         REPO_REF: ${{ inputs.repo_ref }}
         UPLOAD_PATH: ${{ inputs.jfrog_upload_path }}
+        FILENAME_PREFIX: ${{ inputs.filename_prefix }}
       run: |
-        outfile=sbom-${REPO_REF}.zip
+        outfile="${FILENAME_PREFIX}sbom-${REPO_REF}.zip"
         outfile_path=${RUNNER_TEMP}/${outfile}
         upload_path=${UPLOAD_PATH}${REPO_REF}/${outfile}
         cd sbom
